@@ -1,68 +1,85 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader
 import numpy as np
 import os
-import foolbox as fb
 
-class FoolboxAttackGenerator:
+class AttackGenerator:
     """
-    Simplified attack generator using Foolbox.
+    Adversarial attack generator using pure PyTorch.
     """
     def __init__(self, model, device='cuda' if torch.cuda.is_available() else 'cpu'):
         self.model = model
         self.device = device
         self.model.to(device)
-        self.model.eval()
+        self.model.eval()  # Set to evaluation mode
+    
+    def fgsm_attack(self, images, labels, epsilon=0.3):
+        """Fast Gradient Sign Method (FGSM)"""
+        images = images.to(self.device)
+        labels = labels.to(self.device)
+        images.requires_grad = True
         
-        # Create Foolbox model
-        self.fmodel = fb.PyTorchModel(self.model, bounds=(0, 1), device=device)
+        # Forward pass
+        outputs = self.model(images)
+        loss = F.cross_entropy(outputs, labels)
+        
+        # Backward pass to get gradients
+        self.model.zero_grad()
+        loss.backward()
+        
+        # Create adversarial examples
+        gradient = images.grad.data
+        adversarial_images = images + epsilon * gradient.sign()
+        adversarial_images = torch.clamp(adversarial_images, 0, 1)  # Keep valid pixel range
+        
+        return adversarial_images.detach()
+    
+    def pgd_attack(self, images, labels, epsilon=0.3, alpha=0.01, iterations=10):
+        """Simpler PGD implementation that avoids gradient issues"""
+        images = images.to(self.device)
+        labels = labels.to(self.device)
+        original_images = images.clone().detach()
+
+        # Start with random noise
+        adversarial_images = images + torch.randn_like(images) * epsilon
+        adversarial_images = torch.clamp(adversarial_images, 0, 1)
+
+        for i in range(iterations):
+            # Create a new tensor that requires gradients
+            adv_images_with_grad = adversarial_images.clone().detach().requires_grad_(True)
+            
+            # Forward pass
+            outputs = self.model(adv_images_with_grad)
+            loss = F.cross_entropy(outputs, labels)
+            
+            # Backward pass
+            self.model.zero_grad()
+            loss.backward()
+            
+            # Update adversarial images
+            with torch.no_grad():
+                gradient = adv_images_with_grad.grad
+                adversarial_images = adversarial_images + alpha * gradient.sign()
+                
+                # Project back to epsilon ball
+                delta = torch.clamp(adversarial_images - original_images, min=-epsilon, max=epsilon)
+                adversarial_images = torch.clamp(original_images + delta, 0, 1)
+
+            return adversarial_images.detach()
     
     def generate_attack(self, images, labels, attack_type='pgd', epsilon=0.3):
-        """
-        Generate adversarial examples using Foolbox.
-        """
-        # Move inputs to device
-        images, labels = images.to(self.device), labels.to(self.device)
-        
-        # Convert to numpy for Foolbox
-        images_np = images.cpu().numpy()
-        labels_np = labels.cpu().numpy()
-        
-        # Choose attack
+        """Generate adversarial examples for a batch"""
         if attack_type.lower() == 'fgsm':
-            attack = fb.attacks.LinfFastGradientAttack()
+            return self.fgsm_attack(images, labels, epsilon)
         elif attack_type.lower() == 'pgd':
-            attack = fb.attacks.LinfPGD(steps=10, random_start=True)
-        elif attack_type.lower() == 'bim':
-            attack = fb.attacks.LinfBasicIterativeAttack(steps=10)
-        elif attack_type.lower() == 'deepfool':
-            attack = fb.attacks.LinfDeepFoolAttack(steps=50)
+            return self.pgd_attack(images, labels, epsilon)
         else:
             raise ValueError(f"Unknown attack type: {attack_type}")
-        
-        try:
-            # Generate attack - Foolbox returns numpy arrays
-            adversarials_np = attack(self.fmodel, images_np, labels_np, epsilons=epsilon)
-            
-            # Convert back to torch tensor and move to device
-            if isinstance(adversarials_np, tuple):
-                adversarials_np = adversarials_np[0]  # Handle tuple return
-                
-            adversarials_torch = torch.from_numpy(adversarials_np).float().to(self.device)
-            return adversarials_torch
-            
-        except Exception as e:
-            print(f"Error generating {attack_type} attack: {e}")
-            # Return original images if attack fails
-            return images
     
     def test_attack_success(self, clean_images, adversarial_images, labels):
-        """
-        Test the success rate of the attack.
-        """
-        # Ensure all tensors are on the same device
+        """Test the success rate of the attack"""
         clean_images = clean_images.to(self.device)
         adversarial_images = adversarial_images.to(self.device)
         labels = labels.to(self.device)
@@ -85,11 +102,13 @@ def create_attack_dataset(model, dataloader, attack_type='pgd', epsilon=0.3, sav
     Create a dataset of adversarial examples for training the U-Net.
     """
     os.makedirs(save_dir, exist_ok=True)
-    attack_generator = FoolboxAttackGenerator(model)
+    attack_generator = AttackGenerator(model)
     
     all_clean_images = []
     all_adv_images = []
     all_labels = []
+    
+    print(f"Generating {attack_type.upper()} attacks with epsilon={epsilon}...")
     
     for batch_idx, (images, labels) in enumerate(dataloader):
         if batch_idx % 50 == 0:
@@ -99,11 +118,7 @@ def create_attack_dataset(model, dataloader, attack_type='pgd', epsilon=0.3, sav
         adv_images = attack_generator.generate_attack(images, labels, attack_type, epsilon)
         
         # Test attack success
-        clean_acc, attack_success = attack_generator.test_attack_success(
-            images.to(attack_generator.device), 
-            adv_images, 
-            labels.to(attack_generator.device)
-        )
+        clean_acc, attack_success = attack_generator.test_attack_success(images, adv_images, labels)
         
         if batch_idx % 50 == 0:
             print(f'Batch {batch_idx}: Clean Acc: {clean_acc:.3f}, Attack Success: {attack_success:.3f}')
@@ -119,58 +134,16 @@ def create_attack_dataset(model, dataloader, attack_type='pgd', epsilon=0.3, sav
     labels = torch.cat(all_labels)
     
     # Save the adversarial dataset
+    save_path = os.path.join(save_dir, f'adversarial_dataset_{attack_type}_{epsilon}.pt')
     torch.save({
         'clean_images': clean_images,
         'adversarial_images': adv_images,
         'labels': labels,
         'attack_type': attack_type,
         'epsilon': epsilon
-    }, os.path.join(save_dir, f'adversarial_dataset_{attack_type}_{epsilon}.pt'))
+    }, save_path)
     
-    print(f"Adversarial dataset saved with {len(clean_images)} samples")
+    print(f"Adversarial dataset saved to {save_path}")
+    print(f"Dataset contains {len(clean_images)} samples")
+    
     return clean_images, adv_images, labels
-
-# Test function for Foolbox
-if __name__ == "__main__":
-    import sys
-    from pathlib import Path
-    
-    # Add the phase1 directory to Python path
-    phase1_root = Path(__file__).parent.parent.parent  # Goes from src/utils/ to phase1/
-    sys.path.append(str(phase1_root))
-    
-    try:
-        # Now try to import
-        from src.models.classifier import TrafficSignCNN
-        from src.utils.data_loader import GTSRB_Dataset, data_transforms
-        
-        # Load your trained model
-        model = TrafficSignCNN(num_classes=43)
-        model.load_state_dict(torch.load('saved_models/classifier_base.pth', map_location='cpu', weights_only=True))
-        
-        # Test with a small batch
-        dataset = GTSRB_Dataset(root_dir='data/gtsrb/Training', transform=data_transforms['test'])
-        dataloader = DataLoader(dataset, batch_size=16, shuffle=True)
-        
-        # Test all 4 attack types
-        attack_generator = FoolboxAttackGenerator(model)
-        images, labels = next(iter(dataloader))
-        
-        attacks_to_test = ['fgsm', 'pgd', 'bim', 'deepfool']
-        
-        for attack_name in attacks_to_test:
-            print(f"\nTesting {attack_name.upper()} attack...")
-            try:
-                adv_images = attack_generator.generate_attack(images, labels, attack_name, 0.3)
-                clean_acc, attack_success = attack_generator.test_attack_success(
-                    images.to(attack_generator.device), 
-                    adv_images, 
-                    labels.to(attack_generator.device)
-                )
-                print(f"{attack_name.upper()} - Clean acc: {clean_acc:.3f}, Attack success: {attack_success:.3f}")
-            except Exception as e:
-                print(f"Error with {attack_name}: {e}")
-                
-    except ImportError as e:
-        print(f"Import error: {e}")
-        print("Please run this script from the phase1 directory or adjust the paths.")
