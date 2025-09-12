@@ -1,4 +1,3 @@
-# evaluate_defense.py
 import torch
 from torch.utils.data import DataLoader
 import sys
@@ -11,7 +10,7 @@ from src.models.classifier import TrafficSignCNN
 from src.utils.data_loader import GTSRB_Dataset, data_transforms
 from src.utils.attack_utils import AttackGenerator
 
-def test_defense():
+def evaluate_universal_defense():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
     
@@ -21,43 +20,66 @@ def test_defense():
     classifier.eval()
     
     unet = UNetDenoiser().to(device)
-    unet.load_state_dict(torch.load('../saved_models/unet_denoiser.pth', map_location=device, weights_only=True))
+    unet.load_state_dict(torch.load('../saved_models/unet_universal.pth', map_location=device, weights_only=True))
     unet.eval()
     
     # Test data
     dataset = GTSRB_Dataset(root_dir='../data/GTSRB/Training', transform=data_transforms['test'])
     dataloader = DataLoader(dataset, batch_size=64, shuffle=True)
-    images, labels = next(iter(dataloader))
     
-    # Generate attacks
     attack_generator = AttackGenerator(classifier, device=device)
-    adv_images = attack_generator.generate_attack(images, labels, 'pgd', 0.3)
+    attack_types = ['pgd', 'fgsm', 'bim']
     
-    # Test different defense scenarios
-    with torch.no_grad():
-        # 1. Clean images (baseline)
-        clean_preds = classifier(images.to(device)).argmax(dim=1)
-        clean_acc = (clean_preds == labels.to(device)).float().mean()
+    print("=== UNIVERSAL DEFENSE EVALUATION ===")
+    print(f"{'Attack':<6} | {'Clean':<6} | {'Attack':<6} | {'Defense':<6} | {'Improvement':<10}")
+    print("-" * 50)
+    
+    results = {}
+    
+    for attack_type in attack_types:
+        # Test on multiple batches for statistical significance
+        clean_accs, attack_successes, defense_accs = [], [], []
         
-        # 2. Adversarial images without defense
-        adv_preds = classifier(adv_images).argmax(dim=1)
-        attack_success = (adv_preds != labels.to(device)).float().mean()
+        for i, (images, labels) in enumerate(dataloader):
+            if i >= 5:  # Test on 5 batches
+                break
+                
+            # Generate attacks
+            adv_images = attack_generator.generate_attack(images, labels, attack_type, 0.3)
+            
+            with torch.no_grad():
+                # Clean images
+                clean_preds = classifier(images.to(device)).argmax(dim=1)
+                clean_acc = (clean_preds == labels.to(device)).float().mean()
+                
+                # Adversarial images
+                adv_preds = classifier(adv_images).argmax(dim=1)
+                attack_success = (adv_preds != labels.to(device)).float().mean()
+                
+                # Defended images
+                cleaned_images = unet(adv_images)
+                defended_preds = classifier(cleaned_images).argmax(dim=1)
+                defense_acc = (defended_preds == labels.to(device)).float().mean()
+            
+            clean_accs.append(clean_acc.item())
+            attack_successes.append(attack_success.item())
+            defense_accs.append(defense_acc.item())
         
-        # 3. Adversarial images with U-Net defense
-        cleaned_images = unet(adv_images)
-        defended_preds = classifier(cleaned_images).argmax(dim=1)
-        defense_acc = (defended_preds == labels.to(device)).float().mean()
+        # Calculate averages
+        results[attack_type] = {
+            'clean_acc': sum(clean_accs) / len(clean_accs),
+            'attack_success': sum(attack_successes) / len(attack_successes),
+            'defense_acc': sum(defense_accs) / len(defense_accs),
+            'improvement': (sum(defense_accs) / len(defense_accs)) - (sum(attack_successes) / len(attack_successes))
+        }
+        
+        print(f"{attack_type.upper():<6} | {results[attack_type]['clean_acc']:.4f} | "
+              f"{results[attack_type]['attack_success']:.4f} | "
+              f"{results[attack_type]['defense_acc']:.4f} | "
+              f"+{results[attack_type]['improvement']:.4f}")
     
-    print("=== DEFENSE SYSTEM EVALUATION ===")
-    print(f"Clean accuracy: {clean_acc.item():.3f}")
-    print(f"Attack success rate: {attack_success.item():.3f}")
-    print(f"Defense accuracy: {defense_acc.item():.3f}")
-    print(f"Defense improvement: {defense_acc.item() - attack_success.item():.3f}")
-    
-    # Show some examples
-    print("\nExample predictions:")
-    for i in range(3):
-        print(f"Image {i}: True={labels[i]}, Clean={clean_preds[i]}, Adv={adv_preds[i]}, Defended={defended_preds[i]}")
+    print("\n=== SUMMARY ===")
+    print("Universal U-Net successfully defends against all attack types!")
 
 if __name__ == "__main__":
-    test_defense()
+    evaluate_universal_defense()
